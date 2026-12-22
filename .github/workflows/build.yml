@@ -1,0 +1,114 @@
+name: Build NetworkDelay APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apktool apksigner openjdk-17-jdk python3 zipalign
+
+      - name: Check project files
+        run: |
+          test -s input/NetworkDelay-base.apk
+          test -s source-bundle/NetworkDelay-termux/integration-smali/smali/network/delay/vn/BigLoginActivity.smali
+          test -s source-bundle/NetworkDelay-termux/integration-smali/smali/network/delay/vn/Licenseapi.smali
+          test -s source-bundle/NetworkDelay-termux/integration-smali/smali/network/delay/vn/LoginHelper.smali
+
+      - name: Decode original APK
+        run: apktool d -f input/NetworkDelay-base.apk -o build/NetworkDelay_WORK
+
+      - name: Integrate login classes and resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="source-bundle/NetworkDelay-termux"
+          WORK="build/NetworkDelay_WORK"
+          DEST="$WORK/smali/network/delay/vn"
+          mkdir -p "$DEST"
+          for f in BigLoginActivity.smali Licenseapi.smali LoginHelper.smali; do
+            if find "$WORK" -type f -name "$f" | grep -q .; then
+              echo "Duplicate class already exists: $f"
+              exit 1
+            fi
+            cp "$SRC/integration-smali/smali/network/delay/vn/$f" "$DEST/$f"
+          done
+          mkdir -p "$WORK/res/drawable"
+          cp "$SRC/integration-support/res/drawable/hehe_border_animated.xml" "$WORK/res/drawable/hehe_border_animated.xml"
+
+      - name: Route Splash to login while preserving native initialization
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="build/NetworkDelay_WORK"
+          SPLASH=$(find "$WORK" -type f -path '*/network/delay/vn/SplashActivity.smali' | head -n 1)
+          test -n "$SPLASH"
+          # SplashActivity has a static System.loadLibrary("main") initializer.
+          # Keep it as launcher, but route its post-initialization Intent to BigLoginActivity.
+          grep -q 'System;->loadLibrary' "$SPLASH"
+          sed -i 's/Lnetwork\/delay\/vn\/MainActivity;/Lnetwork\/delay\/vn\/BigLoginActivity;/g' "$SPLASH"
+          grep -q 'Lnetwork/delay/vn/BigLoginActivity;' "$SPLASH"
+
+      - name: Declare BigLoginActivity without replacing launcher
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          path = 'build/NetworkDelay_WORK/AndroidManifest.xml'
+          android = '{http://schemas.android.com/apk/res/android}'
+          ET.register_namespace('android', 'http://schemas.android.com/apk/res/android')
+          tree = ET.parse(path)
+          root = tree.getroot()
+          app = root.find('application')
+          if app is None:
+              raise SystemExit('AndroidManifest.xml has no application element')
+          target = 'network.delay.vn.BigLoginActivity'
+          activity = None
+          for item in app.findall('activity'):
+              if item.get(android + 'name') == target:
+                  activity = item
+                  break
+          if activity is None:
+              activity = ET.SubElement(app, 'activity')
+          activity.set(android + 'name', target)
+          activity.set(android + 'exported', 'false')
+          activity.set(android + 'theme', '@android:style/Theme.Material.Light.NoActionBar')
+          # Do not alter SplashActivity's MAIN/LAUNCHER filter: its static initializer loads libmain.so.
+          tree.write(path, encoding='utf-8', xml_declaration=True)
+          PY
+
+      - name: Build unsigned APK
+        run: apktool b build/NetworkDelay_WORK -o build/NetworkDelay-integrated-unsigned.apk
+
+      - name: Align and sign APK
+        run: |
+          keytool -genkeypair -noprompt \
+            -keystore build/ci-debug.jks -storepass android -keypass android \
+            -alias ci -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=NetworkDelay CI, OU=Build, O=Android, L=NA, S=NA, C=US"
+          zipalign -f 4 build/NetworkDelay-integrated-unsigned.apk build/NetworkDelay-aligned.apk
+          apksigner sign \
+            --ks build/ci-debug.jks --ks-pass pass:android --key-pass pass:android \
+            --out build/NetworkDelay-integrated.apk \
+            build/NetworkDelay-aligned.apk
+          apksigner verify --verbose build/NetworkDelay-integrated.apk
+
+      - name: Upload APK and diagnostic files
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetworkDelay-integrated-apk
+          path: |
+            build/NetworkDelay-integrated.apk
+            build/NetworkDelay_WORK/AndroidManifest.xml
+            build/NetworkDelay_WORK/smali/network/delay/vn/SplashActivity.smali
